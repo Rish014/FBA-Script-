@@ -1,0 +1,81 @@
+%% Complete COBRA FBA Script for Recombinant Protein Production
+% Case study: Symlin & Lucentis in E. coli BL21 (iJO1366 model)
+
+initCobraToolbox(false);
+changeCobraSolver('gurobi','LP'); % use 'glpk' if gurobi unavailable
+
+%% Load the iJO1366 model
+model = readCbModel('iJO1366.mat');
+
+%% --- Add Pseudo-reactions for Symlin (37 aa) ---
+symlinMets = {'ala__L_c','cys__L_c','asp__L_c','glu__L_c','phe__L_c','gly_c','his__L_c','ile__L_c','leu__L_c','lys__L_c','met__L_c','asn__L_c','pro__L_c','gln__L_c','arg__L_c','ser__L_c','thr__L_c','val__L_c','tyr__L_c','atp_c','gtp_c','h2o_c'};
+symlinCoeffs = [-3,-2,-3,-3,-2,-3,-1,-1,-4,-2,-1,-1,-2,-1,-2,-3,-2,-2,-1,-148,-74,-222]; % amino acids + energy (ATP/GTP + H2O)
+symlinMetsProd = {'symlin_c','adp_c','gdp_c','pi_c','h_c'};
+symlinCoeffsProd = [1,148,74,222,222]; % product & energy balance
+symlinMetsFinal = [symlinMets, symlinMetsProd];
+symlinCoeffsFinal = [symlinCoeffs, symlinCoeffsProd];
+model = addReaction(model,'SYMLIN_txn','metaboliteList',symlinMetsFinal,'stoichCoeffList',symlinCoeffsFinal,'reversible',false,'lowerBound',0,'upperBound',1000);
+
+%% --- Add Pseudo-reactions for Lucentis (214 aa) ---
+lucentisMets = {'ala__L_c','cys__L_c','asp__L_c','glu__L_c','phe__L_c','gly_c','his__L_c','ile__L_c','leu__L_c','lys__L_c','met__L_c','asn__L_c','pro__L_c','gln__L_c','arg__L_c','ser__L_c','thr__L_c','val__L_c','trp__L_c','tyr__L_c','atp_c','gtp_c','h2o_c'};
+lucentisCoeffs = [-14,-5,-13,-16,-9,-18,-8,-10,-20,-15,-5,-12,-10,-9,-12,-18,-11,-12,-3,-14,-856,-428,-1284];
+lucentisMetsProd = {'lucentis_c','adp_c','gdp_c','pi_c','h_c'};
+lucentisCoeffsProd = [1,856,428,1284,1284];
+lucentisMetsFinal = [lucentisMets, lucentisMetsProd];
+lucentisCoeffsFinal = [lucentisCoeffs, lucentisCoeffsProd];
+model = addReaction(model,'LUCENTIS_txn','metaboliteList',lucentisMetsFinal,'stoichCoeffList',lucentisCoeffsFinal,'reversible',false,'lowerBound',0,'upperBound',1000);
+
+%% --- Define substrate uptake constraints for each induction condition ---
+% Approx. mmol/gDW/h based on 0.5% glucose, 1% lactose, 1% glycerol
+% Shake flask aerobic condition with OUR ~ -15 mmol/gDW/h
+strategies = {'L','LG','IG'};
+substrates = {
+    [-10, -5, 0, -15];   % L: Glucose + Lactose
+    [0, -5, -8, -15];    % LG: Lactose + Glycerol
+    [0, 0, -8, -15];     % IG: Glycerol only (IPTG induction, lactose off)
+};
+
+%% --- Run FBA for each condition ---
+results = table('Size',[0 4], ...
+    'VariableTypes',{'string','double','double','double'}, ...
+    'VariableNames',{'Condition','Biomass','SymlinFlux','LucentisFlux'});
+
+for i = 1:length(strategies)
+    cond = strategies{i};
+    uptake = substrates{i};
+
+    % Reset uptake bounds
+    tempModel = model;
+    tempModel = changeRxnBounds(tempModel,'EX_glc__D_e',0,'b');
+    tempModel = changeRxnBounds(tempModel,'EX_lac__D_e',0,'b');
+    tempModel = changeRxnBounds(tempModel,'EX_glyc_e',0,'b');
+    tempModel = changeRxnBounds(tempModel,'EX_o2_e',0,'b');
+
+    % Apply uptake rates
+    tempModel = changeRxnBounds(tempModel,'EX_glc__D_e',uptake(1),'l');
+    tempModel = changeRxnBounds(tempModel,'EX_lac__D_e',uptake(2),'l');
+    tempModel = changeRxnBounds(tempModel,'EX_glyc_e',uptake(3),'l');
+    tempModel = changeRxnBounds(tempModel,'EX_o2_e',uptake(4),'l');
+
+    % Biomass optimization
+    modelBiomass = changeObjective(tempModel,'BIOMASS_Ec_iJO1366_core_53p95M');
+    FBAbiomass = optimizeCbModel(modelBiomass,'max');
+
+    % Symlin production
+    modelSymlin = changeObjective(tempModel,'SYMLIN_txn');
+    FBAsymlin = optimizeCbModel(modelSymlin,'max');
+
+    % Lucentis production
+    modelLucentis = changeObjective(tempModel,'LUCENTIS_txn');
+    FBAlucentis = optimizeCbModel(modelLucentis,'max');
+
+    % Save results
+    results = [results; {cond, FBAbiomass.f, FBAsymlin.f, FBAlucentis.f}];
+end
+
+%% --- Display results ---
+disp('--- FBA Results for Recombinant Protein Production ---');
+disp(results);
+
+%% --- Save to CSV ---
+writetable(results,'FBA_Recombinant_Protein_Results.csv');
